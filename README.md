@@ -1,161 +1,64 @@
-# LLM-Imitate
+# llmitate
 
-> Fine-tune a local open-weight LLM to imitate someone's Instagram DM texting style — 100% offline, no cloud APIs.
+Fine-tune a local model to text like one specific person, using your Instagram DM export.
+Everything stays on your machines.
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
-![GPU](https://img.shields.io/badge/GPU-NVIDIA%208GB%2B-76b900)
+## How it works
 
----
+- **Base model, not an assistant.** A *base* LLM (default `Qwen2.5-7B`) is fine-tuned on the chat as a
+  plain transcript and simply continues it. There is no system prompt and no persona stats to parrot.
+- **Every message is its own line**, so the model learns her bursts of short messages instead of one blob.
+  Session headers (`--- Wed 14 Jan 2026, 11:41 PM ---`) give it time-of-day awareness.
+- **Loss only on her messages** (and on the speaker label after her lines, which teaches when a burst ends).
+- **Emojis are preserved byte for byte.** Dropped: "Liked a message/reel", reactions, attachment notices,
+  calls, unsends, nickname/collection events. Shares and media become `[reel]`, `[photo]`... for context only.
+- **Chronological validation split**, so held-out data never leaks into training.
+- `transcript.py` is the single definition of the format used by training, the app and the evaluator.
 
-## What it does
+## Layout
 
-1. **Parses** your Instagram DM export into a structured conversation timeline.
-2. **Profiles** the target sender's writing style (emoji habits, slang, sentence length, punctuation patterns).
-3. **Builds** a fine-tuning dataset of `(context → reply)` pairs in Llama 3 chat format.
-4. **Fine-tunes** Llama 3.1 8B Instruct with QLoRA (via [Unsloth](https://github.com/unslothai/unsloth)) on your local GPU.
-5. **Exports** the merged model to GGUF (Q4_K_M) and registers it in [Ollama](https://ollama.com).
-6. **Serves** an interactive chat UI with [Streamlit](https://streamlit.io).
-
-Everything runs locally after the initial model download. Your data never leaves your machine.
-
----
-
-## Requirements
-
-| Requirement | Notes |
+| File | Purpose |
 |---|---|
-| Python 3.10+ | |
-| NVIDIA GPU | 8 GB+ VRAM recommended (tested on 12 GB) |
-| CUDA 12.0+ | CUDA 13 for Blackwell/RTX 50xx |
-| [Ollama](https://ollama.com) | For serving the final model |
+| `parse_export.py` | Export JSON -> `data/processed/conversation.jsonl` |
+| `build_dataset.py` | -> `train.jsonl`, `val.jsonl`, `val_sessions.jsonl`, `pii_review.jsonl` |
+| `train.py` | QLoRA on the GPU machine -> `models/adapters/final` |
+| `export.py` | Merge + GGUF + `Modelfile` |
+| `generate.py` | Ollama client returning a burst of messages |
+| `app.py` | Streamlit chat + Turing test |
+| `evaluate.py` | Real-vs-generated style stats on held-out sessions |
 
----
+## Workflow
 
-## Quick start
+1. **Data machine:** put `message_*.json` in `data/raw/`, then
+   ```bash
+   python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+   cp config.yaml.example config.yaml        # set target_sender / my_sender
+   python parse_export.py && python build_dataset.py
+   pytest tests
+   ```
+   Check the printed sample window and `data/processed/pii_review.jsonl`, then `git push` the code.
+2. **GPU machine (Windows, RTX 5070):** `git pull`, copy `data/raw/*.json` and `config.yaml` over manually.
+   ```powershell
+   python -m venv .venv; .venv\Scripts\activate
+   pip install torch --index-url https://download.pytorch.org/whl/cu128
+   pip install -r requirements-train.txt
+   python parse_export.py; python build_dataset.py
+   python train.py --max-steps 20      # smoke test
+   python train.py                     # full run, best checkpoint by val loss
+   python export.py                    # GGUF + Modelfile
+   ```
+   If Unsloth is troublesome on Windows, use WSL2 with the same steps.
+3. **Run it**, either:
+   - on the GPU machine: `ollama create divyanshi -f Modelfile`, serve with `OLLAMA_HOST=0.0.0.0`, and set
+     `ollama_url` in the laptop's `config.yaml` to `http://<windows-ip>:11434`; or
+   - on the laptop: copy `models/gguf/divyanshi-q4_k_m.gguf` and `Modelfile`, then `ollama create divyanshi -f Modelfile`
+     (4 GB VRAM means partial CPU offload, a few tokens/s, fine for short messages).
+4. `streamlit run app.py` for chat and the Turing test (accuracy near 50% = indistinguishable),
+   `python evaluate.py` for style distributions.
 
-### 1. Clone and install
+## Tuning
 
-```bash
-git clone https://github.com/YOUR_USERNAME/LLM-Imitate.git
-cd LLM-Imitate
-
-python -m venv .venv
-.venv\Scripts\activate        # Windows
-# source .venv/bin/activate   # Linux / macOS
-
-pip install -r requirements.txt
-
-# Install PyTorch with CUDA support (adjust cu130 to your CUDA version)
-pip install torch --index-url https://download.pytorch.org/whl/cu130
-pip install unsloth
-```
-
-### 2. Export your Instagram DMs
-
-In the Instagram app: **Settings → Account → Your activity → Download your information**. Select **JSON format**, then unzip and copy the thread folder into:
-
-```
-data/raw/inbox/<thread-name>/
-  message_1.json
-  message_2.json
-  ...
-```
-
-### 3. Configure
-
-```bash
-cp config.yaml.example config.yaml
-```
-
-Edit `config.yaml`:
-
-| Key | Description |
-|---|---|
-| `thread_path` | Path to the thread folder inside `data/raw/inbox/` |
-| `target_sender` | Exact sender name to imitate (as it appears in the JSON export) |
-| `my_sender` | Your name in the thread |
-| `max_train_samples` | Set to a small number (e.g. `200`) for a quick smoke test; `null` for full training |
-
-### 4. Run the pipeline
-
-```bash
-# Step 1 — Parse the raw export
-python parse_export.py
-
-# Step 2 — Build a style profile for the target sender
-python build_persona_profile.py
-
-# Step 3 — Build the fine-tuning dataset (review pii_review.jsonl first!)
-python build_dataset.py
-
-# Step 4 — Fine-tune (smoke test: set max_train_samples: 200 in config.yaml first)
-python train.py
-
-# Step 5 — Export to GGUF and register with Ollama
-python convert_to_gguf.py
-ollama create persona-imitate -f Modelfile
-
-# Step 6 — Launch the chat UI
-streamlit run app.py
-
-# Step 7 (optional) — Evaluate style fidelity
-python evaluate.py
-```
-
----
-
-## Pipeline overview
-
-| Step | Script | Output |
-|------|--------|--------|
-| 1 | `parse_export.py` | `data/processed/conversation.jsonl` |
-| 2 | `build_persona_profile.py` | `data/processed/persona_profile.json` |
-| 3 | `build_dataset.py` | `train.jsonl`, `val.jsonl`, `pii_review.jsonl` |
-| 4 | `train.py` | LoRA adapter → `models/adapters/final/` |
-| 5 | `convert_to_gguf.py` | Quantized GGUF → `models/gguf/` |
-| 6 | Ollama + `Modelfile` | Local inference model `persona-imitate` |
-| 7 | `app.py` | Streamlit chat UI at `http://localhost:8501` |
-| 8 | `evaluate.py` | Style-fidelity report |
-
----
-
-## Project structure
-
-```
-LLM-Imitate/
-├── config.yaml.example     # Copy to config.yaml and fill in your details
-├── data/
-│   ├── raw/                # Instagram export — gitignored
-│   └── processed/          # Generated artifacts — gitignored
-├── models/
-│   ├── adapters/           # LoRA checkpoints — gitignored
-│   └── gguf/               # Merged + quantized weights — gitignored
-├── parse_export.py
-├── build_persona_profile.py
-├── build_dataset.py
-├── train.py
-├── convert_to_gguf.py
-├── Modelfile
-├── app.py
-├── evaluate.py
-└── utils.py
-```
-
----
-
-## Training tips
-
-- **Smoke test first:** Set `max_train_samples: 200` and `epochs: 1` in `config.yaml` to verify the pipeline end-to-end in ~5 minutes before committing to a full run.
-- **Full run:** Set `max_train_samples: null` and `epochs: 3`. Expect ~1–3 hours depending on your dataset size and GPU.
-- **PII:** Always review `data/processed/pii_review.jsonl` before training — it flags messages containing phone numbers, emails, and similar patterns.
-- **Overfitting:** Keep epochs at 2–3 and watch the validation loss. With 30k+ source messages you should have plenty of data.
-- **GPU memory:** If you see `Unsloth: Will smartly offload gradients`, reduce `max_seq_length` to `1024` and set `packing: false` in `config.yaml`.
-
----
-
-## Configuration reference
-
-See [`config.yaml.example`](config.yaml.example) for all available options with inline comments.
-
----
+- Replies too samey: raise `temperature` (0.9) or lower `min_p`. Too chaotic: lower `temperature`.
+- Wrong thread names: `parse_export.py` prints counts per sender and warns on mismatch.
+- Out of memory: `batch_size: 1`, raise `gradient_accumulation_steps`, or lower `max_seq_length` and `window_chars`.
+- Overfitting (val loss rising): fewer `epochs`; `load_best_model_at_end` already keeps the best checkpoint.

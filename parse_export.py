@@ -1,134 +1,136 @@
 #!/usr/bin/env python3
-"""
-STEP 1 — Parse Instagram DM export → conversation.jsonl
+"""STEP 1 - Parse the Instagram export into conversation.jsonl.
+
+Keeps real text messages and turns media/shares into short placeholders ([reel], [photo]...).
+Drops likes, reactions, attachment notices, calls, unsends and other system messages.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from tqdm import tqdm
+from utils import ensure_dir, fix_value, load_config, write_jsonl
 
-from utils import (
-    ensure_dir,
-    extract_message_text,
-    fix_value,
-    has_media_only,
-    load_config,
-    write_jsonl,
-)
+SYSTEM_PATTERNS = [
+    ("like", re.compile(r"^Liked (a|an|your) .+$", re.I | re.S)),
+    ("reaction", re.compile(r"^Reacted .+ to (your|a) message\s*$", re.I)),
+    ("unsent", re.compile(r"^.* unsent a message\.?$", re.I)),
+    ("call", re.compile(r"^(.* )?(audio|video) (call|chat)\b.*$|^Missed\b.*$|^.* started an? .*(call|video chat).*$", re.I)),
+    ("nickname", re.compile(r"^.* (set|changed) the nickname .*$", re.I)),
+    ("collection", re.compile(r"^.* added to a collection.*$", re.I | re.S)),
+    ("group_event", re.compile(r"^.* (named the group|changed the group|joined the group|left the group|added .+ to the group|changed the theme|set the theme|turned (on|off) vanish mode).*$", re.I)),
+    ("music_invite", re.compile(r"^(Let.s listen and choose the music together|https://open\.spotify\.com/socialsession/).*$", re.I | re.S)),
+]
+ATTACHMENT_RE = re.compile(r"^.*sent an attachment\.?$", re.I | re.S)
+EDITED_RE = re.compile(r"\s*\(edited\)\s*$")  # export artifact appended to edited messages
 
 
-def discover_message_files(thread_path: Path) -> list[Path]:
-    files = list(thread_path.glob("message_*.json"))
+def system_kind(content: str) -> str | None:
+    for name, pattern in SYSTEM_PATTERNS:
+        if pattern.match(content):
+            return name
+    return None
+
+
+def share_placeholder(share: dict[str, Any]) -> str:
+    link = share.get("link") or ""
+    if share.get("profile_share_username"):
+        return "[profile]"
+    if "/reel" in link:
+        return "[reel]"
+    if "/stories/" in link:
+        return "[story]"
+    if "/p/" in link or "/tv/" in link:
+        return "[post]"
+    return "[link]"
+
+
+def media_placeholder(raw: dict[str, Any]) -> str | None:
+    if raw.get("share"):
+        return share_placeholder(raw["share"])
+    if raw.get("photos"):
+        return "[photo]"
+    if raw.get("videos"):
+        return "[video]"
+    if raw.get("audio_files"):
+        return "[voice note]"
+    if raw.get("files"):
+        return "[file]"
+    return None
+
+
+def classify(raw: dict[str, Any]) -> tuple[str, str | None]:
+    """-> (category, text). category is 'text', 'media' or a drop reason."""
+    content = (raw.get("content") or "").strip()
+    if content:
+        sys_kind = system_kind(content)
+        if sys_kind:
+            return sys_kind, None
+        if not ATTACHMENT_RE.match(content):
+            return "text", EDITED_RE.sub("", content)
+    placeholder = media_placeholder(raw)
+    if placeholder:
+        return "media", placeholder
+    return ("attachment_notice" if content else "empty"), None
+
+
+def discover_message_files(root: Path) -> list[Path]:
+    files = list(root.rglob("message_*.json"))
     if not files:
-        raise FileNotFoundError(f"No message_*.json files found in {thread_path}")
-
-    def sort_key(path: Path) -> int:
-        match = re.search(r"message_(\d+)\.json$", path.name)
-        return int(match.group(1)) if match else 0
-
-    return sorted(files, key=sort_key)
+        raise FileNotFoundError(f"No message_*.json files found under {root}")
+    return sorted(files, key=lambda p: (str(p.parent), int(re.search(r"(\d+)", p.stem).group(1))))
 
 
-def load_thread_messages(thread_path: Path) -> list[dict]:
-    all_messages: list[dict] = []
-
-    for path in discover_message_files(thread_path):
+def load_messages(root: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for path in discover_message_files(root):
         with open(path, encoding="utf-8") as f:
             data = fix_value(json.load(f))
-
-        participants = [p.get("name", "") for p in data.get("participants", [])]
-        for raw in data.get("messages", []):
-            raw["_source_file"] = path.name
-            raw["_participants"] = participants
-            all_messages.append(raw)
-
-    all_messages.sort(key=lambda m: m.get("timestamp_ms", 0))
-    return all_messages
+        out.extend(data.get("messages", []))
+    out.sort(key=lambda m: m.get("timestamp_ms", 0))
+    return out
 
 
-def parse_messages(raw_messages: list[dict], include_shares: bool) -> tuple[list[dict], dict]:
-    cleaned: list[dict] = []
-    stats = {
-        "total_raw": len(raw_messages),
-        "skipped_system": 0,
-        "skipped_media_only": 0,
-        "skipped_empty": 0,
-        "kept": 0,
-    }
-
+def parse_messages(
+    raw_messages: list[dict[str, Any]], my_sender: str, target_sender: str
+) -> tuple[list[dict[str, Any]], Counter]:
+    kept: list[dict[str, Any]] = []
+    stats: Counter = Counter()
     for raw in raw_messages:
-        if has_media_only(raw):
-            stats["skipped_media_only"] += 1
+        sender = (raw.get("sender_name") or "").strip()
+        role = "them" if sender == target_sender else "me" if sender == my_sender else None
+        if role is None:
+            stats["drop:other_sender"] += 1
             continue
-
-        text = extract_message_text(raw, include_shares=include_shares)
+        category, text = classify(raw)
         if text is None:
-            if (raw.get("content") or "").strip():
-                stats["skipped_system"] += 1
-            else:
-                stats["skipped_empty"] += 1
+            stats[f"drop:{category}"] += 1
             continue
-
-        sender = fix_value(raw.get("sender_name", "")).strip()
-        cleaned.append(
-            {
-                "sender": sender,
-                "text": text,
-                "timestamp": raw.get("timestamp_ms", 0),
-            }
-        )
-        stats["kept"] += 1
-
-    return cleaned, stats
+        stats[f"keep:{category}"] += 1
+        kept.append({"ts": raw["timestamp_ms"], "role": role, "text": text, "media": category == "media"})
+    return kept, stats
 
 
 def main() -> None:
     cfg = load_config()
-    thread_path = Path(cfg["thread_path"])
     output_dir = ensure_dir(cfg["output_dir"])
-    output_path = output_dir / "conversation.jsonl"
+    raw = load_messages(Path(cfg["thread_path"]))
+    kept, stats = parse_messages(raw, cfg["my_sender"], cfg["target_sender"])
+    write_jsonl(output_dir / "conversation.jsonl", kept)
 
-    print(f"Loading Instagram export from {thread_path} ...")
-    raw_messages = load_thread_messages(thread_path)
-    cleaned, stats = parse_messages(raw_messages, include_shares=cfg.get("include_shares", False))
-
-    write_jsonl(output_path, cleaned)
-
-    senders: dict[str, int] = {}
-    for msg in cleaned:
-        senders[msg["sender"]] = senders.get(msg["sender"], 0) + 1
-
-    if cleaned:
-        ts_start = min(m["timestamp"] for m in cleaned)
-        ts_end = max(m["timestamp"] for m in cleaned)
-        from datetime import datetime, timezone
-
-        d0 = datetime.fromtimestamp(ts_start / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-        d1 = datetime.fromtimestamp(ts_end / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-        date_range = f"{d0} to {d1}"
-    else:
-        date_range = "n/a"
-
-    print(f"\nParsed {stats['kept']:,} messages -> {output_path}")
-    print(f"  Raw messages:      {stats['total_raw']:,}")
-    print(f"  Skipped (system):  {stats['skipped_system']:,}")
-    print(f"  Skipped (media):   {stats['skipped_media_only']:,}")
-    print(f"  Skipped (empty):   {stats['skipped_empty']:,}")
-    print(f"  Date range:        {date_range}")
-    print(f"  Senders:")
-    for name, count in sorted(senders.items(), key=lambda x: -x[1]):
-        print(f"    {name}: {count:,}")
-
-    target = cfg.get("target_sender", "")
-    mine = cfg.get("my_sender", "")
-    if target and target not in senders:
-        print(f"\nWARNING: target_sender '{target}' not found in parsed messages.")
-    if mine and mine not in senders:
-        print(f"WARNING: my_sender '{mine}' not found in parsed messages.")
+    fmt = lambda ts: datetime.fromtimestamp(ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    print(f"Raw messages: {len(raw):,}  ->  kept {len(kept):,}  ({fmt(kept[0]['ts'])} to {fmt(kept[-1]['ts'])})")
+    for key, n in sorted(stats.items()):
+        print(f"  {key:26s}{n:>8,}")
+    by_role = Counter(m["role"] for m in kept if not m["media"])
+    print(f"Text messages: them={by_role['them']:,} me={by_role['me']:,}")
+    if not by_role["them"]:
+        print(f"WARNING: no text messages from target_sender '{cfg['target_sender']}'")
 
 
 if __name__ == "__main__":

@@ -1,50 +1,51 @@
-# LLM-Imitate pipeline configuration
-# Edit these values before running each step.
+# llmitate configuration. Copy to config.yaml and edit.
 
-# --- Data paths ---
-thread_path: "data/raw/inbox"
+# --- Data ---
+thread_path: "data/raw"            # folder holding message_*.json (searched recursively)
 output_dir: "data/processed"
 
-# --- Persona target ---
-# Must match sender_name exactly as it appears in the Instagram export (after mojibake fix).
-target_sender: "Target Name"          # the person to imitate
-my_sender: "Your Name"              # your name in the thread
+# --- Who is who ---
+# Names must match the Instagram export exactly (after mojibake fix).
+target_sender: "Divyanshi Bhatia"  # the person to imitate
+my_sender: "Yashvardhan Rai"       # you
+target_alias: "Divyanshi"          # short names used in the transcript
+my_alias: "Yash"
+timezone: "Asia/Kolkata"           # for the session timestamps in the transcript
 
-# --- Parsing filters ---
-include_shares: false        # include link/share messages as text
-include_reactions_only: false
+# --- Transcript / dataset ---
+session_gap_minutes: 60            # silence this long starts a new "--- date ---" session
+val_fraction: 0.05                 # last N% of sessions (chronological) held out
+window_chars: 4800                 # ~ max_seq_length tokens of transcript (Hinglish+emoji tokenize poorly, keep headroom)
 
-# --- Turn grouping & dataset ---
-turn_gap_seconds: 60         # merge rapid-fire msgs from same sender
-context_messages: 6          # prior turns included as context
-train_split: 0.95
-min_completion_chars: 1      # skip empty completions
-
-# --- PII review ---
-# Messages matching these patterns are flagged in pii_review.jsonl for manual review.
-pii_flag_enabled: true
-
-# --- Model & training ---
-# Set max_train_samples to a small number (e.g. 200) for a quick smoke test.
-# Set to null or remove to use the full dataset.
-max_train_samples: null
-base_model: "unsloth/Llama-3.1-8B-Instruct-bnb-4bit"
+# --- Training (run on the GPU machine) ---
+base_model: "unsloth/Qwen2.5-7B-bnb-4bit"   # a BASE model, not -Instruct
 adapter_output_dir: "models/adapters"
-lora_rank: 16
+max_seq_length: 2048
+lora_rank: 32
 lora_alpha: 32
-lora_dropout: 0.05
-epochs: 1
+lora_dropout: 0.0
+learning_rate: 1.0e-4
+epochs: 2
 batch_size: 2
 gradient_accumulation_steps: 4
-learning_rate: 2.0e-4
-max_seq_length: 2048
 warmup_ratio: 0.03
-save_steps: 9999
-eval_steps: 9999
+eval_steps: 200
+save_steps: 200
+max_steps: null                    # or pass --max-steps N for a smoke test
+
+# --- Export ---
+merged_dir: "models/merged"
+gguf_output_dir: "models/gguf"
+gguf_quant: "q4_k_m"
+ollama_model_name: "divyanshi"
+num_ctx: 4096
 
 # --- Inference ---
-gguf_output_dir: "models/gguf"
-gguf_quant: "Q4_K_M"
-ollama_model_name: "persona-imitate"
-default_temperature: 0.7
-vibe_check_candidates: 3
+ollama_url: "http://localhost:11434"
+temperature: 0.8
+top_p: 0.95
+min_p: 0.05
+repeat_penalty: 1.0
+context_chars: 5500                # how much history goes into the prompt
+max_burst: 6                       # max messages per reply
+typing_delay: true                 # app: pause between bubbles

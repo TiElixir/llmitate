@@ -1,0 +1,8 @@
+# Training machine (Windows/WSL + NVIDIA). Install torch FIRST for your CUDA:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128   (RTX 50xx needs cu128+)
+-r requirements.txt
+unsloth
+transformers>=4.46
+peft
+bitsandbytes
+accelerate

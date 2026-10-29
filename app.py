@@ -1,127 +1,135 @@
 #!/usr/bin/env python3
-"""
-STEP 6 — Local chat UI (Streamlit) via Ollama
-"""
+"""STEP 6 - Chat UI (Streamlit) with a Turing test. Run: streamlit run app.py"""
 
 from __future__ import annotations
 
-import json
+import random
+import time
 from pathlib import Path
 
 import requests
 import streamlit as st
 
-from utils import load_config, summarize_persona_for_prompt
+from evaluate import eval_points
+from generate import generate_burst
+from utils import load_config, read_jsonl
 
-OLLAMA_URL = "http://localhost:11434"
-
-
-def load_system_prompt(cfg: dict) -> str:
-    profile_path = Path(cfg["output_dir"]) / "persona_profile.json"
-    base = (
-        "You are chatting in an Instagram DM. Reply exactly as the other person would — "
-        "same slang, punctuation, emoji habits, and message length. "
-        "Never act like an AI assistant. Stay in character.\n"
-        "IMPORTANT: Use slang and common words naturally and sparingly. DO NOT spam or overuse the same catchphrases in every message."
-    )
-    if profile_path.exists():
-        with open(profile_path, encoding="utf-8") as f:
-            profile = json.load(f)
-        summary = profile.get("system_prompt_summary") or summarize_persona_for_prompt(profile)
-        return f"{base}\n\nStyle notes: {summary}"
-    return base
+cfg = load_config()
+me, them = cfg["my_alias"], cfg["target_alias"]
 
 
-def format_prompt(history: list[dict], system: str, user_message: str) -> str:
-    parts = [
-        "<|begin_of_text|>",
-        "<|start_header_id|>system<|end_header_id|>\n\n",
-        f"{system}<|eot_id|>",
-    ]
-    for msg in history:
-        role = "user" if msg["role"] == "me" else "assistant"
-        parts.append(f"<|start_header_id|>{role}<|end_header_id|>\n\n")
-        parts.append(f"{msg['content']}<|eot_id|>")
-    parts.append("<|start_header_id|>user<|end_header_id|>\n\n")
-    parts.append(f"{user_message}<|eot_id|>")
-    parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-    return "".join(parts)
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
-def generate(prompt: str, model: str, temperature: float, n: int = 1) -> list[str]:
-    results: list[str] = []
-    for _ in range(n):
-        resp = requests.post(
-            f"{OLLAMA_URL}/api/generate",
-            json={
-                "model": model,
-                "prompt": prompt,
-                "stream": False,
-                "raw": True,
-                "options": {"temperature": temperature, "num_predict": 256},
-            },
-            timeout=120,
-        )
-        resp.raise_for_status()
-        results.append(resp.json().get("response", "").strip())
-    return results
+def bubble(role: str, text: str) -> None:
+    with st.chat_message("user" if role == "me" else "assistant"):
+        st.text(text)
+
+
+def chat_mode(temperature: float, hold: bool, typing: bool) -> None:
+    st.title(f"Chatting with {them}")
+    st.session_state.setdefault("history", [])
+    history = st.session_state.history
+
+    with st.sidebar:
+        reply_now = hold and st.button("Let her reply")
+        regen = st.button("Regenerate reply")
+        if st.button("New chat"):
+            st.session_state.history = []
+            st.rerun()
+    if regen:
+        while history and history[-1]["role"] == "them":
+            history.pop()
+
+    for m in history:
+        bubble(m["role"], m["text"])
+
+    typed = st.chat_input("Message")
+    if typed:
+        history.append({"role": "me", "text": typed, "ts": now_ms()})
+        bubble("me", typed)
+    if not history or history[-1]["role"] != "me":
+        return
+    if (typed and not hold) or reply_now or regen:
+        try:
+            with st.spinner(f"{them} is typing..."):
+                burst = generate_burst(history, cfg, temperature)
+        except requests.RequestException as exc:
+            st.error(f"Ollama error: {exc}")
+            return
+        for text in burst:
+            if typing:
+                time.sleep(min(0.6 + len(text) * 0.035, 4.0))
+            history.append({"role": "them", "text": text, "ts": now_ms()})
+            bubble("them", text)
+
+
+def new_trial(points: list[dict], temperature: float) -> dict | None:
+    for _ in range(10):
+        p = random.choice(points)
+        if not p["actual"]:
+            continue
+        fake = generate_burst(p["history"], cfg, temperature)
+        if fake:
+            return {"context": p["history"][-8:], "real": p["actual"], "fake": fake, "real_is_a": random.random() < 0.5, "answer": None}
+    return None
+
+
+def turing_mode(temperature: float) -> None:
+    st.title("Which one is really her?")
+    path = Path(cfg["output_dir"]) / "val_sessions.jsonl"
+    if not path.exists():
+        st.error("Run build_dataset.py first (needs val_sessions.jsonl).")
+        return
+    points = eval_points(read_jsonl(path), cfg)
+    st.session_state.setdefault("score", [0, 0])
+    trial = st.session_state.get("trial")
+    if trial is None or st.sidebar.button("Skip / next trial"):
+        try:
+            trial = st.session_state.trial = new_trial(points, temperature)
+        except requests.RequestException as exc:
+            st.error(f"Ollama error: {exc}")
+            return
+    if trial is None:
+        st.error("Could not generate a trial.")
+        return
+
+    correct, total = st.session_state.score
+    st.sidebar.metric("Correct", f"{correct}/{total}", f"{100 * correct // total}%" if total else None)
+    for m in trial["context"]:
+        bubble(m["role"], m["text"])
+    a, b = (trial["real"], trial["fake"]) if trial["real_is_a"] else (trial["fake"], trial["real"])
+    col_a, col_b = st.columns(2)
+    for col, label, msgs in ((col_a, "A", a), (col_b, "B", b)):
+        with col:
+            st.subheader(label)
+            for t in msgs:
+                st.text(t)
+    if trial["answer"] is None:
+        c1, c2 = st.columns(2)
+        guess = "A" if c1.button("A is real") else "B" if c2.button("B is real") else None
+        if guess:
+            trial["answer"] = guess
+            ok = (guess == "A") == trial["real_is_a"]
+            st.session_state.score = [correct + ok, total + 1]
+            st.rerun()
+    else:
+        ok = (trial["answer"] == "A") == trial["real_is_a"]
+        st.success("Correct" if ok else f"Wrong: {'A' if trial['real_is_a'] else 'B'} was real")
+        if st.button("Next trial"):
+            st.session_state.trial = None
+            st.rerun()
 
 
 def main() -> None:
-    cfg = load_config()
-    model_name = cfg.get("ollama_model_name", "persona-imitate")
-    target_name = cfg.get("target_sender", "them")
-    default_temp = cfg.get("default_temperature", 0.7)
-    vibe_n = cfg.get("vibe_check_candidates", 3)
-    system_prompt = load_system_prompt(cfg)
-
-    st.set_page_config(page_title="Persona Chat", page_icon="💬")
-    st.title(f"Chat as {target_name}")
-    st.caption("Local persona-mimicking chatbot · powered by Ollama")
-
-    if "history" not in st.session_state:
-        st.session_state.history = []
-
+    st.set_page_config(page_title=f"llmitate: {them}", page_icon="💬")
     with st.sidebar:
-        temperature = st.slider("Temperature", 0.1, 1.5, default_temp, 0.05)
-        st.markdown("**Low** = more in-character & repetitive  \n**High** = more creative")
-        vibe_mode = st.toggle("Vibe check mode", value=False)
-        if vibe_mode:
-            st.info(f"Generates {vibe_n} candidate replies per message.")
-        if st.button("Clear chat"):
-            st.session_state.history = []
-            st.rerun()
-
-    for msg in st.session_state.history:
-        with st.chat_message("user" if msg["role"] == "me" else "assistant"):
-            st.write(msg["content"])
-
-    user_input = st.chat_input("Type a message...")
-    if user_input:
-        st.session_state.history.append({"role": "me", "content": user_input})
-        with st.chat_message("user"):
-            st.write(user_input)
-
-        prompt = format_prompt(st.session_state.history[:-1], system_prompt, user_input)
-        try:
-            n = vibe_n if vibe_mode else 1
-            replies = generate(prompt, model_name, temperature, n=n)
-        except requests.RequestException as exc:
-            st.error(f"Ollama error: {exc}. Is Ollama running? Model created?")
-            return
-
-        if vibe_mode:
-            with st.chat_message("assistant"):
-                for i, reply in enumerate(replies, 1):
-                    st.markdown(f"**Candidate {i}:** {reply}")
-            reply = replies[0]
-        else:
-            reply = replies[0]
-            with st.chat_message("assistant"):
-                st.write(reply)
-
-        st.session_state.history.append({"role": "them", "content": reply})
+        mode = st.radio("Mode", ["Chat", "Turing test"])
+        temperature = st.slider("Temperature", 0.3, 1.3, float(cfg["temperature"]), 0.05)
+        hold = st.checkbox("Hold reply (send several messages first)", value=False)
+        typing = st.checkbox("Typing delay", value=bool(cfg["typing_delay"]))
+    chat_mode(temperature, hold, typing) if mode == "Chat" else turing_mode(temperature)
 
 
-if __name__ == "__main__":
-    main()
+main()

@@ -1,225 +1,113 @@
 #!/usr/bin/env python3
-"""
-STEP 4 — LoRA/QLoRA fine-tune with Unsloth
+"""STEP 3 - QLoRA fine-tune a BASE model on the transcript windows (run on the GPU machine).
+
+Loss is computed only on the target's messages (see transcript.build_segments).
+
+    python train.py --max-steps 20     # smoke test
+    python train.py                    # full run
 """
 
 from __future__ import annotations
 
+import argparse
 import json
-from pathlib import Path
 
 from utils import ensure_dir, load_config, read_jsonl
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-steps", type=int, default=None, help="stop after N steps (smoke test)")
+    args = ap.parse_args()
     cfg = load_config()
-    output_dir = ensure_dir(cfg["output_dir"])
-    adapter_dir = ensure_dir(cfg["adapter_output_dir"])
-
-    train_path = output_dir / "train.jsonl"
-    val_path = output_dir / "val.jsonl"
-    if not train_path.exists():
-        raise FileNotFoundError(f"Missing {train_path}. Run build_dataset.py first.")
 
     try:
-        from unsloth import FastLanguageModel
-        from datasets import Dataset
-        from trl import SFTTrainer, SFTConfig
+        from unsloth import FastLanguageModel  # must be imported before transformers
     except ImportError as e:
-        raise ImportError(
-            "Training dependencies missing. Install with:\n"
-            "  pip install torch --index-url https://download.pytorch.org/whl/cu130\n"
-            "  pip install unsloth transformers datasets peft trl bitsandbytes"
-        ) from e
+        raise SystemExit("Install training deps first: see requirements-train.txt") from e
+    import torch
+    from transformers import DataCollatorForSeq2Seq, Trainer, TrainingArguments
 
-    train_records = read_jsonl(train_path)
-    val_records = read_jsonl(val_path) if val_path.exists() else []
+    from transcript import tokenize_segments
 
-    max_samples = cfg.get("max_train_samples", None)
-    if max_samples:
-        train_records = train_records[:int(max_samples)]
-        val_records = val_records[:max(1, int(max_samples) // 10)]
-        print(f"[smoke test] Capped to {len(train_records)} train / {len(val_records)} val samples.")
+    out = ensure_dir(cfg["output_dir"])
+    adapter_dir = ensure_dir(cfg["adapter_output_dir"])
+    max_len = cfg["max_seq_length"]
 
     print(f"Loading base model: {cfg['base_model']}")
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=cfg["base_model"],
-        max_seq_length=cfg.get("max_seq_length", 2048),
-        dtype=None,
-        load_in_4bit=True,
+        model_name=cfg["base_model"], max_seq_length=max_len, dtype=None, load_in_4bit=True
     )
-
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
     model = FastLanguageModel.get_peft_model(
         model,
-        r=cfg.get("lora_rank", 16),
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj",
-        ],
-        lora_alpha=cfg.get("lora_alpha", 32),
-        lora_dropout=cfg.get("lora_dropout", 0.05),
+        r=cfg["lora_rank"],
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        lora_alpha=cfg["lora_alpha"],
+        lora_dropout=cfg["lora_dropout"],
         bias="none",
         use_gradient_checkpointing="unsloth",
         random_state=42,
     )
 
-    train_ds = Dataset.from_list(train_records)
-    val_ds = Dataset.from_list(val_records) if val_records else None
+    def load(name: str) -> list[dict]:
+        path = out / name
+        if not path.exists():
+            return []
+        rows = (tokenize_segments(tokenizer, [tuple(s) for s in r["segments"]], max_len) for r in read_jsonl(path))
+        return [r for r in rows if r]
 
-    has_val = val_ds is not None
+    train_ds, val_ds = load("train.jsonl"), load("val.jsonl")
+    if not train_ds:
+        raise SystemExit(f"No training data in {out}. Run build_dataset.py first.")
+    n_tok = sum(sum(l != -100 for l in r["labels"]) for r in train_ds)
+    print(f"Train windows: {len(train_ds):,}  Val windows: {len(val_ds):,}  Trained tokens: {n_tok:,}")
 
-    # Use SFTConfig (trl's own config class) to avoid pickle mismatch
-    # when saving checkpoints with newer trl+transformers combos.
-    sft_cfg = SFTConfig(
+    max_steps = args.max_steps or cfg.get("max_steps") or -1
+    has_val = bool(val_ds)
+    targs = TrainingArguments(
         output_dir=str(adapter_dir),
-        # --- dataset ---
-        dataset_text_field="text",
-        max_seq_length=cfg.get("max_seq_length", 2048),
-        # --- training ---
-        per_device_train_batch_size=cfg.get("batch_size", 2),
-        per_device_eval_batch_size=cfg.get("batch_size", 2),
-        gradient_accumulation_steps=cfg.get("gradient_accumulation_steps", 4),
-        num_train_epochs=cfg.get("epochs", 3),
-        learning_rate=cfg.get("learning_rate", 2e-4),
-        warmup_ratio=cfg.get("warmup_ratio", 0.03),
-        logging_steps=1,
-        save_steps=cfg.get("save_steps", 500),
-        eval_steps=cfg.get("eval_steps", 500) if has_val else None,
-        eval_strategy="steps" if has_val else "no",
-        save_total_limit=2,
-        fp16=False,
-        bf16=True,
-        optim="adamw_8bit",
-        weight_decay=0.01,
+        per_device_train_batch_size=cfg["batch_size"],
+        per_device_eval_batch_size=cfg["batch_size"],
+        gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
+        num_train_epochs=cfg["epochs"],
+        max_steps=max_steps,
+        learning_rate=cfg["learning_rate"],
+        warmup_ratio=cfg["warmup_ratio"],
         lr_scheduler_type="cosine",
-        seed=42,
+        weight_decay=0.01,
+        optim="adamw_8bit",
+        bf16=True,
+        logging_steps=5,
+        eval_strategy="steps" if has_val else "no",
+        eval_steps=cfg["eval_steps"],
+        save_strategy="steps",
+        save_steps=cfg["save_steps"],
+        save_total_limit=2,
+        load_best_model_at_end=has_val,
+        metric_for_best_model="eval_loss" if has_val else None,
+        greater_is_better=False if has_val else None,
+        dataloader_num_workers=0,  # Windows
         report_to="none",
-        # Packing can sometimes trigger CPU gradient offloading on 12GB cards, killing speed.
-        # Disabling it relies on natural short padding, which is way faster here.
-        packing=False,
+        seed=42,
     )
-
-    import sys
-    import time
-    import torch
-    from transformers import TrainerCallback
-
-    class CliGuiCallback(TrainerCallback):
-        def __init__(self, total_steps):
-            self.total_steps = total_steps
-            self.start_time = time.time()
-            self.has_printed = False
-
-        def on_step_end(self, args, state, control, **kwargs):
-            if state.global_step == 0:
-                return
-
-            # Calculate metrics
-            step = state.global_step
-            total = self.total_steps
-            pct = (step / total) * 100
-            
-            # Progress bar
-            bar_len = 30
-            filled_len = int(bar_len * step // total)
-            bar = '=' * filled_len + '>' + ' ' * (bar_len - filled_len - 1)
-            if filled_len == bar_len:
-                bar = '=' * bar_len
-
-            # Timing & ETA
-            elapsed = time.time() - self.start_time
-            steps_per_sec = step / elapsed if elapsed > 0 else 0
-            eta_sec = (total - step) / steps_per_sec if steps_per_sec > 0 else 0
-            
-            def format_time(seconds):
-                if seconds < 60: return f"{seconds:.0f}s"
-                if seconds < 3600: return f"{seconds//60:.0f}m {seconds%60:.0f}s"
-                return f"{seconds//3600:.0f}h {(seconds%3600)//60:.0f}m"
-
-            eta_str = format_time(eta_sec)
-            elapsed_str = format_time(elapsed)
-
-            # Metrics
-            loss = "N/A"
-            for log in reversed(state.log_history):
-                if "loss" in log:
-                    loss = f"{log['loss']:.4f}"
-                    break
-
-            lr = "N/A"
-            for log in reversed(state.log_history):
-                if "learning_rate" in log:
-                    lr = f"{log['learning_rate']:.2e}"
-                    break
-
-            # VRAM
-            vram_alloc = torch.cuda.memory_allocated() / 1024**3
-            vram_max = torch.cuda.max_memory_allocated() / 1024**3
-            vram_str = f"{vram_alloc:.2f}GB / {vram_max:.2f}GB"
-
-            # ANSI coloring & positioning
-            # Move cursor up by 8 lines if we already printed once, so we overwrite the panel
-            if self.has_printed:
-                sys.stdout.write("\033[8A")
-            else:
-                self.has_printed = True
-
-            panel = (
-                f"\033[1;36m┌────────────────────────────────────────────────────────┐\033[0m\n"
-                f"\033[1;36m│\033[0m \033[1;33mLLM-Imitate Fine-Tuning Dashboard\033[0m                      \033[1;36m│\033[0m\n"
-                f"\033[1;36m├────────────────────────────────────────────────────────┤\033[0m\n"
-                f"\033[1;36m│\033[0m Progress: [{bar}] {pct:.1f}% ({step}/{total}) \033[1;36m│\033[0m\n"
-                f"\033[1;36m│\033[0m Epoch: {state.epoch:.2f} | Loss: \033[1;31m{loss}\033[0m | LR: \033[1;32m{lr}\033[0m               \033[1;36m│\033[0m\n"
-                f"\033[1;36m│\033[0m Elapsed: {elapsed_str} | ETA: {eta_str} | Speed: {steps_per_sec:.2f} step/s \033[1;36m│\033[0m\n"
-                f"\033[1;36m│\033[0m GPU VRAM: {vram_str}                               \033[1;36m│\033[0m\n"
-                f"\033[1;36m└────────────────────────────────────────────────────────┘\033[0m\n"
-            )
-            sys.stdout.write(panel)
-            sys.stdout.flush()
-
-    # Calculate steps
-    # Packed sequence dataset length might change, but we can approximate it or use state.max_steps
-    # Actually state.max_steps is set once training starts. So we can grab it from trainer.
-    # To pass it, we can initialize callback with a placeholder and set total_steps inside training if needed,
-    # or let the callback fetch total steps dynamically.
-    
-    # We will initialize callback with 0 and retrieve max_steps on the fly
-    class CliGuiDynamicCallback(CliGuiCallback):
-        def __init__(self):
-            super().__init__(total_steps=1)
-        def on_step_end(self, args, state, control, **kwargs):
-            self.total_steps = state.max_steps
-            super().on_step_end(args, state, control, **kwargs)
-
-    trainer = SFTTrainer(
+    trainer = Trainer(
         model=model,
-        tokenizer=tokenizer,
+        args=targs,
         train_dataset=train_ds,
-        eval_dataset=val_ds,
-        args=sft_cfg,
-        callbacks=[CliGuiDynamicCallback()],
+        eval_dataset=val_ds or None,
+        data_collator=DataCollatorForSeq2Seq(tokenizer, padding=True, label_pad_token_id=-100),
     )
-
-    print(f"Training on {len(train_records):,} examples ...")
-    # Hide the default transformers tqdm bar so it doesn't clash with our CLI GUI
+    print(f"CUDA: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NOT AVAILABLE'}")
     trainer.train()
 
-    final_dir = adapter_dir / "final"
-    final_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(final_dir))
-    tokenizer.save_pretrained(str(final_dir))
-
-    meta = {
-        "base_model": cfg["base_model"],
-        "train_examples": len(train_records),
-        "val_examples": len(val_records),
-        "adapter_path": str(final_dir),
-    }
+    final = adapter_dir / "final"
+    model.save_pretrained(str(final))
+    tokenizer.save_pretrained(str(final))
     with open(adapter_dir / "training_meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
-
-    print(f"\nTraining complete. Adapter saved -> {final_dir}")
-    print("Next: bash convert_to_gguf.sh")
+        json.dump({"base_model": cfg["base_model"], "train_windows": len(train_ds), "val_windows": len(val_ds)}, f, indent=2)
+    print(f"Adapter saved -> {final}\nNext: python export.py")
 
 
 if __name__ == "__main__":

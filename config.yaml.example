@@ -15,30 +15,32 @@ timezone: "Asia/Kolkata"           # for the session timestamps in the transcrip
 # --- Transcript / dataset ---
 session_gap_minutes: 60            # silence this long starts a new "--- date ---" session
 val_fraction: 0.05                 # last N% of sessions (chronological) held out
-window_chars: 4800                 # ~ max_seq_length tokens of transcript (Hinglish+emoji tokenize poorly, keep headroom)
+window_chars: 2400                 # ~830 tokens avg (Qwen: ~2.9 chars/token; emoji-heavy text ~2.3), under max_seq_length
 
 # --- Training (run on the GPU machine) ---
-base_model: "unsloth/Qwen2.5-7B-bnb-4bit"   # a BASE model, not -Instruct
+base_model: "Qwen/Qwen2.5-1.5B"          # a BASE model (not -Instruct). 3B OOMs on a 4 GB GPU; use 3B only with more VRAM
 adapter_output_dir: "models/adapters"
-max_seq_length: 2048
-lora_rank: 32
+max_seq_length: 1024
+lora_rank: 16
 lora_alpha: 32
 lora_dropout: 0.0
-learning_rate: 1.0e-4
+learning_rate: 1.5e-4
 epochs: 2
-batch_size: 2
-gradient_accumulation_steps: 4
+batch_size: 1
+gradient_accumulation_steps: 16
 warmup_ratio: 0.03
-eval_steps: 200
-save_steps: 200
+eval_steps: 50
+val_max_windows: 48              # evaluation is slow on a 4 GB GPU
+save_steps: 50
 max_steps: null                    # or pass --max-steps N for a smoke test
 
 # --- Export ---
 merged_dir: "models/merged"
-gguf_output_dir: "models/gguf"
-gguf_quant: "q4_k_m"
+gguf_quant: "q4_K_M"               # Ollama quantization applied at `ollama create`
 ollama_model_name: "divyanshi"
 num_ctx: 4096
+gguf_output_dir: "models/gguf"
+llama_cpp_dir: "~/stuff/llama.cpp"    # checkout providing convert_hf_to_gguf.py + gguf-py
 
 # --- Inference ---
 ollama_url: "http://localhost:11434"

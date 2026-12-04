@@ -1,8 +1,10 @@
-# Training machine (Windows/WSL + NVIDIA). Install torch FIRST for your CUDA:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu128   (RTX 50xx needs cu128+)
+# Training env (Python 3.12, separate from the app venv). Install torch first:
+#   uv venv --python 3.12 .venv-train
+#   uv pip install --python .venv-train/bin/python torch --index-url https://download.pytorch.org/whl/cu126
+#   uv pip install --python .venv-train/bin/python -r requirements-train.txt
 -r requirements.txt
-unsloth
 transformers>=4.46
 peft
 bitsandbytes
 accelerate
+tqdm
